@@ -14,7 +14,48 @@ export type Database = {
   }
   public: {
     Tables: {
-      [_ in never]: never
+      bfsi_prompts: {
+        Row: {
+          context: string
+          created_at: string
+          final_prompt: string
+          id: string
+          output_format: string
+          report_type: string
+          required_sections: Json
+          role: string
+          task: string
+          tone: string
+          user_input: string
+        }
+        Insert: {
+          context: string
+          created_at?: string
+          final_prompt: string
+          id?: string
+          output_format: string
+          report_type: string
+          required_sections?: Json
+          role: string
+          task: string
+          tone: string
+          user_input: string
+        }
+        Update: {
+          context?: string
+          created_at?: string
+          final_prompt?: string
+          id?: string
+          output_format?: string
+          report_type?: string
+          required_sections?: Json
+          role?: string
+          task?: string
+          tone?: string
+          user_input?: string
+        }
+        Relationships: []
+      }
     }
     Views: {
       [_ in never]: never
