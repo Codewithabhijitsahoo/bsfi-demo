@@ -75,8 +75,12 @@ Otherwise, return a JSON object with these fields:
 Return ONLY valid JSON. No prose, no code fences.`;
 
 async function callGemini(userInput: string, reportType: string, outputFormat: string) {
-  const apiKey = process.env.LOVABLE_API_KEY;
-  if (!apiKey) throw new Error("AI gateway not configured");
+  const geminiApiKey = process.env.GEMINI_API_KEY;
+  const lovableApiKey = process.env.LOVABLE_API_KEY;
+
+  if (!geminiApiKey && !lovableApiKey) {
+    throw new Error("Neither GEMINI_API_KEY nor LOVABLE_API_KEY is configured in the environment.");
+  }
 
   const userMessage = `Report Type: ${reportType}
 Output Format: ${outputFormat}
@@ -84,87 +88,143 @@ Output Format: ${outputFormat}
 Raw Input:
 ${userInput}`;
 
-  const res = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: "google/gemini-2.5-flash",
-      messages: [
-        { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content: userMessage },
-      ],
-      response_format: { type: "json_object" },
-    }),
-  });
+  if (geminiApiKey) {
+    // Call Google Gemini API directly
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: userMessage,
+              },
+            ],
+          },
+        ],
+        systemInstruction: {
+          parts: [
+            {
+              text: SYSTEM_PROMPT,
+            },
+          ],
+        },
+        generationConfig: {
+          responseMimeType: "application/json",
+        },
+      }),
+    });
 
-  if (res.status === 429) throw new Error("Rate limit exceeded. Please try again shortly.");
-  if (res.status === 402) throw new Error("AI credits exhausted. Please add credits to continue.");
-  if (!res.ok) {
-    const t = await res.text();
-    throw new Error(`AI gateway error (${res.status}): ${t.slice(0, 200)}`);
+    if (!res.ok) {
+      const errorText = await res.text();
+      throw new Error(`Gemini API error (${res.status}): ${errorText.slice(0, 200)}`);
+    }
+
+    const data = await res.json();
+    const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!content) throw new Error("Empty response from Gemini API");
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      const cleaned = content.replace(/```json|```/g, "").trim();
+      parsed = JSON.parse(cleaned);
+    }
+    return parsed;
+  } else {
+    // Call Lovable gateway
+    const res = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${lovableApiKey}`,
+      },
+      body: JSON.stringify({
+        model: "google/gemini-2.5-flash",
+        messages: [
+          { role: "system", content: SYSTEM_PROMPT },
+          { role: "user", content: userMessage },
+        ],
+        response_format: { type: "json_object" },
+      }),
+    });
+
+    if (res.status === 429) throw new Error("Rate limit exceeded. Please try again shortly.");
+    if (res.status === 402) throw new Error("AI credits exhausted. Please add credits to continue.");
+    if (!res.ok) {
+      const t = await res.text();
+      throw new Error(`AI gateway error (${res.status}): ${t.slice(0, 200)}`);
+    }
+
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) throw new Error("Empty AI response");
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      const cleaned = content.replace(/```json|```/g, "").trim();
+      parsed = JSON.parse(cleaned);
+    }
+    return parsed;
   }
-
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error("Empty AI response");
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    // Strip code fences if model added them anyway
-    const cleaned = content.replace(/```json|```/g, "").trim();
-    parsed = JSON.parse(cleaned);
-  }
-  return parsed;
 }
 
+const BACKEND_URL = process.env.PYTHON_BACKEND_URL || "http://127.0.0.1:8000";
+
 export const generatePrompt = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) => GenerateInput.parse(data))
+  .validator((data: unknown) => GenerateInput.parse(data))
   .handler(async ({ data }) => {
-    const raw = await callGemini(data.user_input, data.report_type, data.output_format);
-    const validated = PromptSchema.parse(raw);
+    const res = await fetch(`${BACKEND_URL}/api/generate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(data),
+    });
 
-    const supabase = getServerSupabase();
-    const { data: inserted, error } = await supabase
-      .from("bfsi_prompts")
-      .insert({
-        user_input: data.user_input,
-        report_type: data.report_type,
-        output_format: data.output_format,
-        role: validated.role,
-        context: validated.context,
-        task: validated.task,
-        required_sections: validated.required_sections,
-        tone: validated.tone,
-        final_prompt: validated.final_prompt,
-      })
-      .select()
-      .single();
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Python backend error: ${errText}`);
+    }
 
-    if (error) throw new Error(error.message);
-    return inserted;
+    return await res.json();
   });
 
 export const getHistory = createServerFn({ method: "GET" }).handler(async () => {
-  const supabase = getServerSupabase();
-  const { data, error } = await supabase
-    .from("bfsi_prompts")
-    .select("*")
-    .order("created_at", { ascending: false })
-    .limit(50);
-  if (error) throw new Error(error.message);
-  return data ?? [];
+  const res = await fetch(`${BACKEND_URL}/api/history`);
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Python backend error: ${errText}`);
+  }
+
+  return (await res.json()) ?? [];
 });
 
 export const deleteHistory = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) => z.object({ id: z.string().uuid() }).parse(data))
+  .validator((data: unknown) => z.object({ id: z.string().uuid() }).parse(data))
   .handler(async ({ data }) => {
-    const supabase = getServerSupabase();
-    const { error } = await supabase.from("bfsi_prompts").delete().eq("id", data.id);
-    if (error) throw new Error(error.message);
-    return { ok: true };
+    const res = await fetch(`${BACKEND_URL}/api/delete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ id: data.id }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Python backend error: ${errText}`);
+    }
+
+    return await res.json();
   });
+
